@@ -148,15 +148,30 @@ class DriverRidesView(tk.Frame):
                 return
             ride_id = int(row[0])
             self.db_cursor.execute(
-                "UPDATE bookings SET driver_username = %s, status = 'Assigned' "
-                "WHERE id = %s AND status = 'Pending' AND (driver_username IS NULL OR driver_username = '' OR driver_username = 'Unassigned' OR driver_username = %s)",
-                (self.username, ride_id, self.username)
+                """
+                UPDATE bookings
+                SET driver_username = %s, status = 'Assigned'
+                WHERE id = %s
+                  AND status = 'Pending'
+                  AND (driver_username IS NULL OR driver_username = '' OR driver_username = 'Unassigned' OR driver_username = %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM (
+                          SELECT id FROM bookings
+                          WHERE driver_username = %s AND status IN ('Assigned', 'In Progress')
+                      ) AS active_rides
+                  )
+                """,
+                (self.username, ride_id, self.username, self.username)
             )
             done = self.db_cursor.rowcount
             self.db_conn.commit()
             self.refresh_rides()
             if done == 0:
-                messagebox.showinfo("Taken", "Another driver already accepted this ride.", parent=self)
+                self.db_cursor.execute("SELECT id FROM bookings WHERE driver_username = %s AND status IN ('Assigned', 'In Progress') LIMIT 1", (self.username,))
+                if self.db_cursor.fetchone():
+                    messagebox.showwarning("Active Ride", "Complete your current ride before accepting another.", parent=self)
+                else:
+                    messagebox.showinfo("Taken", "Another driver already accepted this ride.", parent=self)
             else:
                 messagebox.showinfo("Accepted", f"Ride #{ride_id} moved to Current Ride.", parent=self)
         except Error as err:
@@ -192,6 +207,17 @@ class BookingFrame(tk.Frame):
 
     def on_tab_shown(self):
         self.load_bookings()
+
+    def _has_active_customer_ride(self, customer_username):
+        if not customer_username:
+            return None
+        self.db_cursor.execute(
+            "SELECT id, pickup_location, dropoff_location, status FROM bookings "
+            "WHERE customer_username = %s AND status IN ('Pending', 'Assigned', 'In Progress') "
+            "ORDER BY id DESC LIMIT 1",
+            (customer_username,)
+        )
+        return self.db_cursor.fetchone()
 
     def _has_active_driver_ride(self, driver_username, exclude_booking_id=None):
         if not driver_username or driver_username == "Unassigned":
@@ -404,6 +430,15 @@ class BookingFrame(tk.Frame):
             return
         try:
             self.db_conn.commit()
+            active_ride = self._has_active_customer_ride(self.username)
+            if active_ride:
+                messagebox.showwarning(
+                    "One Active Ride Limit",
+                    f"You already have an active ride (#{active_ride[0]}: {active_ride[1]} -> {active_ride[2]}, "
+                    f"Status: {active_ride[3]}). Complete or cancel it before booking another.",
+                    parent=self
+                )
+                return
             _, pct, disc_amt, final_fare = _compute_promo_fare(vehicle_type, pickup, dropoff, promo_raw)
             receipt_code = f"EC-{self.username.upper()[:6]}-{os.urandom(2).hex().upper()}"
             self.db_cursor.execute(
@@ -442,15 +477,30 @@ class BookingFrame(tk.Frame):
                 return
             booking_id = int(row[0])
             self.db_cursor.execute(
-                "UPDATE bookings SET driver_username = %s, status = 'Assigned' "
-                "WHERE id = %s AND status = 'Pending' AND (driver_username IS NULL OR driver_username = '' OR driver_username = 'Unassigned' OR driver_username = %s)",
-                (self.username, booking_id, self.username)
+                """
+                UPDATE bookings
+                SET driver_username = %s, status = 'Assigned'
+                WHERE id = %s
+                  AND status = 'Pending'
+                  AND (driver_username IS NULL OR driver_username = '' OR driver_username = 'Unassigned' OR driver_username = %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM (
+                          SELECT id FROM bookings
+                          WHERE driver_username = %s AND status IN ('Assigned', 'In Progress')
+                      ) AS active_rides
+                  )
+                """,
+                (self.username, booking_id, self.username, self.username)
             )
             updated = self.db_cursor.rowcount
             self.db_conn.commit()
             self.load_bookings()
             if updated == 0:
-                messagebox.showinfo("Ride Unavailable", "That ride was already accepted by another driver.", parent=self)
+                active_now = self._has_active_driver_ride(self.username)
+                if active_now:
+                    messagebox.showwarning("One Active Ride Limit", f"You already have active ride #{active_now[0]}. Complete it first.", parent=self)
+                else:
+                    messagebox.showinfo("Ride Unavailable", "That ride was already accepted by another driver.", parent=self)
             else:
                 messagebox.showinfo("Ride Accepted", f"Ride #{booking_id} is now in your Current Ride section.", parent=self)
         except Error as err:
@@ -470,13 +520,27 @@ class BookingFrame(tk.Frame):
         if not driver_user:
             messagebox.showwarning("Missing Driver", "Enter a driver username to assign.", parent=self)
             return
+        booking_id = int(row[0])
         try:
             self.db_conn.commit()
-            self.db_cursor.execute("UPDATE bookings SET driver_username = %s, status = 'Assigned' WHERE id = %s", (driver_user, int(row[0])))
+            active_ride = self._has_active_driver_ride(driver_user, exclude_booking_id=booking_id)
+            if active_ride:
+                messagebox.showwarning(
+                    "Driver Busy",
+                    f"@{driver_user} already has active ride #{active_ride[0]} "
+                    f"({active_ride[1]} -> {active_ride[2]}, Status: {active_ride[3]}). "
+                    "Complete or unassign that ride first.",
+                    parent=self
+                )
+                return
+            self.db_cursor.execute(
+                "UPDATE bookings SET driver_username = %s, status = 'Assigned' WHERE id = %s",
+                (driver_user, booking_id)
+            )
             self.db_conn.commit()
             self.driver_assign_input.clear()
             self.load_bookings()
-            messagebox.showinfo("Driver Assigned", f"Ride #{int(row[0])} assigned to @{driver_user}.", parent=self)
+            messagebox.showinfo("Driver Assigned", f"Ride #{booking_id} assigned to @{driver_user}.", parent=self)
         except Error as err:
             self.db_conn.rollback()
             messagebox.showerror("Update Error", f"Could not assign driver: {err}", parent=self)
